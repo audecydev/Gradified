@@ -36,3 +36,26 @@ The example uses invented *sample IDs* only to demonstrate parsing. They do not 
 Test a genuine OCR scan, wrong submission ID, duplicated block, large content, crossed-out work, missing confidence, unknown region and swapped question. Record the actual mapping errors. A schema check alone is not a handwriting-recognition benchmark.
 
 See [Evidence and question binding](evidence_and_question_binding.md).
+
+## Merged OCR & Backend Adapter (`mistral-extractor` + `backend/`)
+
+When running the full-stack application (`backend/` + `frontend/`), OCR extraction and grading engine routing are wired through:
+
+| Component | File | Responsibility & Failure Points |
+|---|---|---|
+| **Django settings & env** | `backend/grad_backend/settings.py` | Adds `src/` and `mistral-extractor/` to `sys.path`; loads `MISTRAL_API_KEY` from `mistral-extractor/.env` or root `.env`. |
+| **Two-pass Mistral OCR** | `mistral-extractor/mistral_two_pass_extractor.py` | `extract_document_bytes` runs Pass 1 (`mistral-ocr-latest`) and Pass 2 (`mistral-medium-latest`, configurable via `MISTRAL_VISION_MODEL`) using the exam `expected_questions` blueprint. `qa_pairs_to_normalized_evidence` maps `qa_pairs` (+ `_fallback_extract_missing_from_markdown` for missed inline MCQs/blocks) to Wire v1 JSON. |
+| **Backend grading service** | `backend/api/grading_service.py` | `grade_submission_with_ocr_engine` admits Wire v1 via `parse_normalized_evidence_payload`, then routes `CHOICE` -> `evaluate_single_select_choice`, `NUMERIC` -> `evaluate_numeric_scalar`, `DIRECT` -> `DirectTextSemanticEvaluator` (`_MistralDirectSemanticProvider`, or offline `rapidfuzz` fallback), and totals via `reduce_question` + `exact_sum`. |
+
+### Quick Verification Commands
+
+```sh
+# 1. Install backend + OCR dependencies
+python -m pip install -r backend/requirements.txt
+
+# 2. Run Django API & OCR/semantic integration tests
+cd backend && python manage.py test api
+
+# 3. Run grading engine unit/contract/integration tests
+PYTHONPATH=src:. python -m pytest -q --ignore=tests/property
+```

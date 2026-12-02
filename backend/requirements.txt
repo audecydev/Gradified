@@ -1,0 +1,8 @@
+django>=5.0
+djangorestframework>=3.15
+djangorestframework-simplejwt>=5.3
+django-cors-headers>=4.3
+rapidfuzz>=3.9
+requests>=2.31
+mistralai>=1.0
+python-dotenv>=1.0

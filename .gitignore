@@ -29,6 +29,17 @@ dist/
 *.p12
 *.pfx
 
+# Frontend dependencies & build
+node_modules/
+frontend/dist/
+
+# Local SQLite database
+db.sqlite3
+*.sqlite3
+
+# Runtime OCR diagram outputs
+backend/media/ocr_diagrams/
+
 # Local editor/OS state
 .vscode/
 Thumbs.db

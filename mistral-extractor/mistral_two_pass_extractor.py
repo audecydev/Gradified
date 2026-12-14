@@ -21,7 +21,7 @@ The document contains questions, answers, math equations, and diagrams.
 You must map EVERY question/item to its corresponding answer.
 CRITICAL EXTRACTION RULES:
 1. Do NOT skip or merge compact/inline answers (for example: "1(b) 2(c) 3(b)", "1-B, 2-C", "Q1: A, Q2: D", or Markdown table rows). Each numbered or labeled question MUST be emitted as its own separate object in "qa_pairs".
-2. If an expected question list is provided in the prompt, check the entire document (including inline MCQ groups, tables, and out-of-order sections) and emit an entry for every expected question ID that has an answer or blank marker in the document.
+2. If an expected question list is provided in the prompt, check the entire document (including inline MCQ groups, tables, unnumbered sequential answers under section headers like "A1. MCQs", and out-of-order sections) and emit an entry for every expected question ID that has an answer or blank marker in the document.
 3. For blank/unanswered questions, set "answer_text" to "".
 
 Output ONLY a JSON object matching this schema:

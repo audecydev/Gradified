@@ -667,6 +667,90 @@ def _build_single_criterion_authority(
     return QuestionScoringAuthority(rubric=rubric, policy=policy)
 
 
+def _resolve_choice_selection(student_answer_text: str, choice_spec: Dict[str, Any]) -> str:
+    """
+    Resolve student selection letter ('A'-'D') from either:
+    1) explicit option letter like 'B', '(b)', 'Option C', 'b) Cheese', '(b) Cheese'
+    2) True/False keywords (and short OCR variants like 'tune'/'tue') when options are True/False
+    3) option text matching against choice_spec['options'] (e.g. 'order of events' -> 'B').
+    """
+    student_clean = student_answer_text.strip()
+    if not student_clean:
+        return ""
+
+    upper = student_clean.upper()
+    # 1. Explicit option letter with wrapper/delimiter or standalone single letter
+    #    (Avoids false-matching the English article "A " in sentences like "A magnet has 2 poles...")
+    m_exact = re.match(r'^\s*(?:OPTION\s*)?\(?\s*([A-D])\s*\)?[\.\:\)\s]*$', upper)
+    if m_exact:
+        return m_exact.group(1)
+
+    m_wrapped = re.match(r'^\s*(?:OPTION\s+([A-D])\b|\(\s*([A-D])\s*\)|([A-D])\s*[\)\.\:\-])', upper)
+    if m_wrapped:
+        return next(g for g in m_wrapped.groups() if g)
+
+    # 2. Parse options list into [(letter, normalized_text), ...]
+    options = choice_spec.get("options") or []
+    parsed_opts: List[Tuple[str, str]] = []
+    for idx, opt in enumerate(options):
+        if isinstance(opt, str):
+            m_opt = re.match(r'^\s*\(?([A-Da-d])\)?[\s\.\:\-\)]+(.*)$', opt.strip())
+            if m_opt:
+                letter = m_opt.group(1).upper()
+                opt_text = m_opt.group(2).strip()
+            else:
+                letter = chr(ord('A') + idx)
+                opt_text = opt.strip()
+        elif isinstance(opt, dict):
+            letter = str(opt.get("id") or opt.get("label") or chr(ord('A') + idx)).upper()
+            opt_text = str(opt.get("text") or opt.get("value") or "").strip()
+        else:
+            continue
+        norm_opt = re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9\s]', ' ', opt_text.lower())).strip()
+        if norm_opt:
+            parsed_opts.append((letter, norm_opt))
+
+    norm_student = re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9\s]', ' ', student_clean.lower())).strip()
+    if not norm_student:
+        return ""
+
+    # 3. True/False explicit & OCR-resilient matching when options are True/False
+    opt_texts = {t for _, t in parsed_opts}
+    if opt_texts == {"true", "false"}:
+        letter_by_tf = {t: l for l, t in parsed_opts}
+        has_true = bool(re.search(r'\btrue\b', norm_student))
+        has_false = bool(re.search(r'\bfalse\b', norm_student))
+        if has_false and not has_true:
+            return letter_by_tf["false"]
+        if has_true and not has_false:
+            return letter_by_tf["true"]
+        if len(norm_student) <= 8:
+            t_sim = fuzz.ratio(norm_student, "true")
+            f_sim = fuzz.ratio(norm_student, "false")
+            if t_sim >= 70 and t_sim > f_sim + 10:
+                return letter_by_tf["true"]
+            if f_sim >= 70 and f_sim > t_sim + 10:
+                return letter_by_tf["false"]
+
+    # 4. Option-text matching (ratio + token_set_ratio with margin check)
+    if parsed_opts:
+        scored: List[Tuple[float, str]] = []
+        for letter, norm_opt in parsed_opts:
+            if norm_student == norm_opt:
+                return letter
+            r_score = fuzz.ratio(norm_student, norm_opt)
+            ts_score = fuzz.token_set_ratio(norm_student, norm_opt)
+            combined = max(r_score, ts_score * 0.96)
+            scored.append((combined, letter))
+        scored.sort(reverse=True)
+        best_score, best_letter = scored[0]
+        second_score = scored[1][0] if len(scored) > 1 else 0.0
+        if best_score >= 70.0 and (best_score - second_score >= 5.0 or best_score >= 90.0):
+            return best_letter
+
+    return ""
+
+
 def evaluate_choice_question(
     question_spec: Dict[str, Any],
     student_answer_text: str,
@@ -681,10 +765,7 @@ def evaluate_choice_question(
     choice_spec = question_spec.get("choice_spec", {})
     correct_option = choice_spec.get("correct_option", "").strip().upper()
 
-    # Extract student choice: e.g., "A", "option B", "(c)", "D"
-    student_clean = student_answer_text.strip().upper()
-    m = re.search(r'\b([A-D])\b', student_clean)
-    student_selection = m.group(1) if m else (student_clean[:1] if student_clean else "")
+    student_selection = _resolve_choice_selection(student_answer_text, choice_spec)
 
     option_universe = ["A", "B", "C", "D"]
     if correct_option and correct_option not in option_universe:
@@ -925,9 +1006,31 @@ class _StaticModelAnswerSource:
 class _MistralDirectSemanticProvider:
     """Calls Mistral chat API to produce strict DirectTextSemanticEvaluator JSON bytes."""
 
-    def __init__(self, api_key: str, model: str = "mistral-small-latest"):
+    def __init__(self, api_key: str, model: str = "mistral-medium-latest"):
         self._api_key = api_key
         self._model = os.environ.get("MISTRAL_SEMANTIC_MODEL", model)
+
+    @staticmethod
+    def _system_prompt() -> str:
+        return (
+            "You are a fair, accurate academic grading judge. Evaluate the student's answer against the question, "
+            "model answer, and rubric criteria.\n"
+            "CRITICAL GRADING RULES:\n"
+            "1. FACTUAL ACCURACY FIRST: Check for factual accuracy, logical direction, and conceptual correctness — NEVER award high marks "
+            "just because keywords overlap if the statement is factually wrong, contradictory, or reversed "
+            "(e.g. '360°' instead of '0°', 'East to west' instead of 'west to east').\n"
+            "2. REJECT NON-ANSWERS: Off-topic, flippant, gibberish answers, or answers that merely copy/repeat the question text without answering it must receive INSUFFICIENT.\n"
+            "3. OCR-RESILIENT READING: Student text comes from handwritten OCR. Minor letter/spelling slips (e.g. 'Latituded sun' for 'Latitudes run', 'Perime Meridian' for 'Prime Meridian', 'heam Sabha' for 'Gram Sabha') are OCR/spelling noise — interpret the clear intended meaning and NEVER mark INSUFFICIENT for OCR typos.\n"
+            "4. CALIBRATED RUBRIC LEVELS: Reserve INSUFFICIENT for factually wrong/inverted, blank, or off-topic answers. "
+            "Reserve PARTIAL for answers that miss most of the core concept OR are a minimal 1-line answer (<20 words) on a >=4-mark question. "
+            "When a student writes a solid, accurate multi-sentence answer covering the main idea (even if 1-2 secondary examples or sub-terms from the model answer are omitted), award GOOD (or EXCELLENT if all main points are covered).\n"
+            "5. QUANTITY CHECK: If the question asks for a specific number of items (e.g. 'two examples', 'three differences'), "
+            "verify how many valid distinct items the student actually gave and scale the level proportionally.\n"
+            "6. Output ONLY a JSON object with exact top-level keys {\"schema_version\": \"1\", \"judgments\": [...]}.\n"
+            "7. Each item in \"judgments\" must have exact keys: "
+            "\"criterion_id\", \"selected_level\", \"evidence_refs\" (non-empty list of block_ids), "
+            "\"concise_rationale\" (<=200 chars), \"uncertainties\" (list of strings, [] if none)."
+        )
 
     def evaluate(self, *, request: DirectTextSemanticRequest) -> bytes:
         from mistralai.client import Mistral
@@ -940,19 +1043,6 @@ class _MistralDirectSemanticProvider:
         evidence_desc = "\n".join(
             f"- {b.block_id}: {b.content}" for b in request.evidence_blocks
         )
-        system_prompt = (
-            "You are a strict academic grading judge. Evaluate the student's answer against the question, "
-            "model answer, and rubric criteria.\n"
-            "CRITICAL GRADING RULES:\n"
-            "1. Check for factual accuracy, logical direction, and conceptual correctness — NEVER award high marks "
-            "just because keywords overlap if the statement is factually wrong, contradictory, or reversed "
-            "(e.g. '360°' instead of '0°', 'East to west' instead of 'west to east').\n"
-            "2. Off-topic, flippant, or gibberish answers must receive the lowest level (e.g. INSUFFICIENT).\n"
-            "3. Output ONLY a JSON object with exact top-level keys {\"schema_version\": \"1\", \"judgments\": [...]}.\n"
-            "4. Each item in \"judgments\" must have exact keys: "
-            "\"criterion_id\", \"selected_level\", \"evidence_refs\" (non-empty list of block_ids), "
-            "\"concise_rationale\" (<=200 chars), \"uncertainties\" (list of strings, [] if none)."
-        )
         user_prompt = (
             f"Question ({request.question_id}): {request.question_text}\n"
             f"Model Answer: {request.model_answer_text}\n"
@@ -964,11 +1054,143 @@ class _MistralDirectSemanticProvider:
             response_format={"type": "json_object"},
             temperature=0.0,
             messages=[
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": self._system_prompt()},
                 {"role": "user", "content": user_prompt},
             ],
         )
         return resp.choices[0].message.content.encode("utf-8")
+
+
+class _PrefetchedSemanticProvider:
+    """Serves pre-fetched batched semantic bytes through DirectTextSemanticEvaluator, with single-call fallback."""
+
+    def __init__(self, prefetched_bytes: Optional[bytes], fallback: _MistralDirectSemanticProvider):
+        self._prefetched_bytes = prefetched_bytes
+        self._fallback = fallback
+
+    def evaluate(self, *, request: DirectTextSemanticRequest) -> bytes:
+        if self._prefetched_bytes is not None:
+            return self._prefetched_bytes
+        return self._fallback.evaluate(request=request)
+
+
+def _build_default_direct_criteria(max_marks: Decimal) -> List[Dict[str, Any]]:
+    """Build single-criterion rubric for 1-2m questions, or 2-criterion analytic rubric for >=3m."""
+    if max_marks < Decimal("3"):
+        return [
+            {
+                "criterion_id": "concept_accuracy",
+                "description": "Accuracy of core concept and scientific/factual explanation",
+                "levels": [
+                    {"level_id": "EXCELLENT", "points": float(max_marks), "description": "Completely accurate, thorough explanation matching model answer"},
+                    {"level_id": "GOOD", "points": float(max_marks * Decimal("0.75")), "description": "Accurate with minor omissions"},
+                    {"level_id": "PARTIAL", "points": float(max_marks * Decimal("0.40")), "description": "Partial understanding, key terms missing"},
+                    {"level_id": "INSUFFICIENT", "points": 0.0, "description": "Incorrect, factually wrong, or irrelevant answer"},
+                ],
+            }
+        ]
+
+    core_max = (max_marks * Decimal("0.60")).quantize(Decimal("0.01"))
+    depth_max = (max_marks - core_max).quantize(Decimal("0.01"))
+    return [
+        {
+            "criterion_id": "core_accuracy",
+            "description": "Factual accuracy and correctness of core concept (0 if factually inverted or copied question)",
+            "levels": [
+                {"level_id": "EXCELLENT", "points": float(core_max), "description": "Core concept is completely accurate with no factual errors"},
+                {"level_id": "GOOD", "points": float((core_max * Decimal("0.75")).quantize(Decimal("0.01"))), "description": "Mostly accurate with minor conceptual gaps"},
+                {"level_id": "PARTIAL", "points": float((core_max * Decimal("0.40")).quantize(Decimal("0.01"))), "description": "Partially correct core idea"},
+                {"level_id": "INSUFFICIENT", "points": 0.0, "description": "Factually wrong, inverted, gibberish, or copied question"},
+            ],
+        },
+        {
+            "criterion_id": "completeness_depth",
+            "description": "Elaboration, requested item count, supporting examples, and depth (cap at PARTIAL/INSUFFICIENT for 1-line answers)",
+            "levels": [
+                {"level_id": "EXCELLENT", "points": float(depth_max), "description": "Full elaboration with all requested items/examples"},
+                {"level_id": "GOOD", "points": float((depth_max * Decimal("0.75")).quantize(Decimal("0.01"))), "description": "Good detail with minor omissions"},
+                {"level_id": "PARTIAL", "points": float((depth_max * Decimal("0.40")).quantize(Decimal("0.01"))), "description": "Brief/minimal answer or missing half the requested items"},
+                {"level_id": "INSUFFICIENT", "points": 0.0, "description": "Single-line minimal answer, missing examples, or no substance"},
+            ],
+        },
+    ]
+
+
+def _batch_evaluate_direct_questions(
+    exam_questions_data: List[Dict[str, Any]],
+    question_answers: Dict[str, str],
+    api_key: str,
+    batch_size: int = 12,
+) -> Dict[str, bytes]:
+    """Batch evaluate non-blank DIRECT questions in 1-2 Mistral calls, returning {qid: wire_json_bytes}."""
+    from mistralai.client import Mistral
+
+    items = []
+    for q_spec in exam_questions_data:
+        if q_spec.get("type", "DIRECT").upper() not in ("DIRECT", "SEMANTIC"):
+            continue
+        qid = str(q_spec.get("question_id") or "")
+        stu_ans = (question_answers.get(qid) or "").strip()
+        model_ans = str(q_spec.get("model_answer") or "").strip()
+        if not qid or not stu_ans or not model_ans:
+            continue
+        max_marks = Decimal(str(q_spec.get("max_marks", 5)))
+        criteria = (q_spec.get("rubric") or {}).get("criteria") or _build_default_direct_criteria(max_marks)
+        items.append({
+            "question_id": qid,
+            "max_marks": float(max_marks),
+            "question_text": str(q_spec.get("question_text") or f"Question {qid}"),
+            "model_answer": model_ans,
+            "evidence_block_id": f"{qid}-block-1",
+            "student_answer": stu_ans,
+            "criteria": [
+                {
+                    "criterion_id": str(c.get("criterion_id")),
+                    "description": str(c.get("description") or ""),
+                    "levels": [
+                        {"level_id": str(l["level_id"]), "description": str(l.get("description") or "")}
+                        for l in (c.get("levels") or [])
+                    ],
+                }
+                for c in criteria
+            ],
+        })
+
+    if not items:
+        return {}
+
+    model = os.environ.get("MISTRAL_SEMANTIC_MODEL", "mistral-medium-latest")
+    client = Mistral(api_key=api_key)
+    prefetched: Dict[str, bytes] = {}
+
+    batch_system = (
+        _MistralDirectSemanticProvider._system_prompt()
+        + "\n8. You will receive a JSON array of questions. Return ONLY a JSON object: "
+        "{\"results\": {\"<question_id>\": {\"schema_version\": \"1\", \"judgments\": [...]}}}."
+    )
+
+    for start in range(0, len(items), batch_size):
+        chunk = items[start:start + batch_size]
+        try:
+            resp = client.chat.complete(
+                model=model,
+                response_format={"type": "json_object"},
+                temperature=0.0,
+                messages=[
+                    {"role": "system", "content": batch_system},
+                    {"role": "user", "content": json.dumps({"questions": chunk}, ensure_ascii=False)},
+                ],
+            )
+            parsed = json.loads(resp.choices[0].message.content)
+            results_map = parsed.get("results") if isinstance(parsed, dict) else None
+            if isinstance(results_map, dict):
+                for qid, q_payload in results_map.items():
+                    if isinstance(q_payload, dict):
+                        prefetched[str(qid)] = json.dumps(q_payload, separators=(",", ":")).encode("utf-8")
+        except Exception as exc:
+            logger.warning(f"Batched semantic evaluation failed for chunk starting at {start}: {exc}")
+
+    return prefetched
 
 
 _DEFAULT_SEMANTIC_LIMITS = DirectTextSemanticLimits(
@@ -1062,6 +1284,7 @@ def evaluate_direct_semantic_question(
     question_spec: Dict[str, Any],
     student_answer_text: str,
     submission_ref: str = "sub-default",
+    prefetched_bytes: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates DIRECT / SEMANTIC textual questions using grading.semantic_evaluator.DirectTextSemanticEvaluator
@@ -1075,18 +1298,7 @@ def evaluate_direct_semantic_question(
     criteria = rubric.get("criteria", [])
 
     if not criteria:
-        criteria = [
-            {
-                "criterion_id": "concept_accuracy",
-                "description": "Accuracy of core concept and scientific/factual explanation",
-                "levels": [
-                    {"level_id": "EXCELLENT", "points": float(max_marks), "description": "Completely accurate, thorough explanation matching model answer"},
-                    {"level_id": "GOOD", "points": float(max_marks * Decimal("0.75")), "description": "Accurate with minor omissions"},
-                    {"level_id": "PARTIAL", "points": float(max_marks * Decimal("0.40")), "description": "Partial understanding, key terms missing"},
-                    {"level_id": "INSUFFICIENT", "points": 0.0, "description": "Incorrect, factually wrong, or irrelevant answer"}
-                ]
-            }
-        ]
+        criteria = _build_default_direct_criteria(max_marks)
 
     resolved_auth, scoring_auth = _build_direct_authority_for_spec(qid, question_text, criteria, max_marks)
     crit_by_id = {str(c.get("criterion_id") or "concept_accuracy"): c for c in criteria}
@@ -1122,9 +1334,10 @@ def evaluate_direct_semantic_question(
                     ),
                 ),
             )
+            single_provider = _MistralDirectSemanticProvider(api_key=mistral_key)
             evaluator = DirectTextSemanticEvaluator(
                 model_answer_source=_StaticModelAnswerSource(model_answer),
-                provider=_MistralDirectSemanticProvider(api_key=mistral_key),
+                provider=_PrefetchedSemanticProvider(prefetched_bytes, single_provider),
                 limits=_DEFAULT_SEMANTIC_LIMITS,
                 evaluator_metadata=EvaluatorMetadata(evaluator_id="mistral-direct-semantic", version="1"),
             )
@@ -1400,7 +1613,13 @@ def grade_submission_with_ocr_engine(
         raw_evidence_dict = json.loads(evidence_bytes.decode("utf-8"))
         ocr_metadata = {}
 
-    # 2. Evaluate Each Question with Appropriate Engine
+    # 2. Evaluate Each Question with Appropriate Engine (batched semantic pre-fetch for DIRECT)
+    mistral_key = _get_mistral_api_key()
+    prefetched_direct = (
+        _batch_evaluate_direct_questions(exam_questions_data, question_answers, mistral_key)
+        if mistral_key else {}
+    )
+
     awarded_scoring_decimals: List[ScoringDecimal] = []
     max_scoring_decimals: List[ScoringDecimal] = []
     question_evaluations = []
@@ -1415,7 +1634,12 @@ def grade_submission_with_ocr_engine(
         elif q_type == "NUMERIC":
             res = evaluate_numeric_question(q_spec, student_ans, submission_ref=submission_ref)
         else:  # DIRECT / SEMANTIC
-            res = evaluate_direct_semantic_question(q_spec, student_ans, submission_ref=submission_ref)
+            res = evaluate_direct_semantic_question(
+                q_spec,
+                student_ans,
+                submission_ref=submission_ref,
+                prefetched_bytes=prefetched_direct.get(str(qid)),
+            )
 
         awarded_scoring_decimals.append(_to_scoring_decimal(res["awarded_marks"]))
         max_scoring_decimals.append(_to_scoring_decimal(res["max_marks"]))

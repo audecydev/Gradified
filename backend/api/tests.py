@@ -317,3 +317,47 @@ class OCRAndSemanticIntegrationTests(TestCase):
             )
         self.assertEqual(res["awarded_marks"], 0.0)
         self.assertEqual(res["criteria_judgments"][0]["selected_level"], "INSUFFICIENT")
+
+    def test_choice_resolution_handles_option_text_true_false_and_leading_article(self):
+        from .grading_service import evaluate_choice_question
+
+        # 1. Leading article "A magnet..." must NOT match Option A when options are True/False
+        tf_spec = {
+            "question_id": "Q7",
+            "type": "CHOICE",
+            "max_marks": 1,
+            "choice_spec": {"correct_option": "B", "options": ["A: True", "B: False"]},
+        }
+        res_tf = evaluate_choice_question(tf_spec, "A magnet has 2 poles so it is false")
+        self.assertEqual(res_tf["extracted_choice"], "B")
+        self.assertTrue(res_tf["is_correct"])
+
+        # 2. Short OCR slip "Tune" -> "True"
+        tf_true_spec = {
+            "question_id": "Q6",
+            "type": "CHOICE",
+            "max_marks": 1,
+            "choice_spec": {"correct_option": "A", "options": ["A: True", "B: False"]},
+        }
+        res_ocr_tf = evaluate_choice_question(tf_true_spec, "Tune")
+        self.assertEqual(res_ocr_tf["extracted_choice"], "A")
+        self.assertTrue(res_ocr_tf["is_correct"])
+
+        # 3. Shortened option text ("order of events" -> "B: Chronological order of events")
+        mcq_spec = {
+            "question_id": "Q12",
+            "type": "CHOICE",
+            "max_marks": 1,
+            "choice_spec": {
+                "correct_option": "B",
+                "options": ["A: Random list", "B: Chronological order of events", "C: Fictional story", "D: Map legend"],
+            },
+        }
+        res_txt = evaluate_choice_question(mcq_spec, "order of events")
+        self.assertEqual(res_txt["extracted_choice"], "B")
+        self.assertTrue(res_txt["is_correct"])
+
+        # 4. Parenthesized letter + text "(b) Cheese"
+        res_wrap = evaluate_choice_question(mcq_spec, "(b) Cheese")
+        self.assertEqual(res_wrap["extracted_choice"], "B")
+        self.assertTrue(res_wrap["is_correct"])
